@@ -1,5 +1,9 @@
 __pycache__/
 *.pyc
-runs/
 sample_input.png
 .ipynb_checkpoints/
+# Keep training logs (csv, summary, config, report) in git; skip large files
+runs/*/checkpoints/
+runs/*/videos/
+*.pt
+*.mp4
