@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+runs/
+sample_input.png
+.ipynb_checkpoints/
