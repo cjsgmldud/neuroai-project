@@ -22,6 +22,7 @@ Proposal: [docs/Proposal_Presentation.pdf](docs/Proposal_Presentation.pdf)
 | `train_connectome.py` | DQN training (baseline, gradient-trained readout). `--shuffle` for the shuffled-connectome control |
 | `train_dopamine.py` | **Aim 2**: KC -> MBON learned by a dopamine (TD-error, three-factor) rule; CNN and readout still trained by gradient. `--dan compartment` or `--dan global`, `--eta`, `--lam` |
 | `make_report.py` | Builds `runs/report.html` comparing every run (tables and plots) |
+| `trace_compare.py` | Model comparison: (1) architecture of each model, (2) driving traces on the map, one trial across training, learning curves, (3) statistics (success rate, lane deviation, heading SD; 95% CI; paired tests vs baseline). Writes `runs/trace_comparison/index.html`. Needs `scipy` |
 | `check_net.py` | Activation statistics per layer and estimated training speed |
 | `plot_training.py` | Training/evaluation curves with convergence point |
 | `reevaluate_checkpoints.py` | Re-tests every checkpoint on 20 new starting positions |
@@ -39,6 +40,7 @@ python train_connectome.py --shuffle
 python train_dopamine.py          # Aim 2, writes runs/dopamine_compartment/
 python train_dopamine.py --dan global
 python make_report.py             # open runs/report.html
+python trace_compare.py --models "Baseline=connectome" "+Dopamine=dopamine_compartment" "Shuffled=shuffled"
 python plot_training.py --run connectome
 python reevaluate_checkpoints.py --runs connectome
 python record_stages.py --run connectome
