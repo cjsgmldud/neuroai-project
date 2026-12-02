@@ -56,7 +56,9 @@ Outputs go to `runs/<name>/`. Logs (`*.csv`, `summary.txt`, `config.txt`) are tr
   So the CNN is frozen (copied from the trained baseline run) and MBON -> action is a fixed rule.
 - **Fixed opponent readout.** The 50 MBONs are split once into an approach group (M+) and an
   avoid group (M-) for each of the 5 steering actions. Drive for action a = mean M+_a - mean M-_a.
-- **Dopamine = TD error.** delta = r + gamma * max Q(s') - Q(s, a), clipped to +-1.
+- **Dopamine = TD error.** delta = 0.1·r + gamma * max Q(s') - Q(s, a), clipped to +-1. The reward is
+  scaled by `--reward_scale` 0.1 so returns (~1) fit the range of the fixed readout's Q values; otherwise
+  delta is often clipped and leaving the road looks no worse than a small error. Logs keep the raw reward.
   A KC eligibility trace with a time constant in seconds (`--tau`, default 0.5 s) links KC activity
   to dopamine that arrives later.
 - **Depression-based compartments.** Reward (delta > 0) acts on the avoid groups, punishment (delta < 0)

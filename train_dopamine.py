@@ -6,7 +6,9 @@ Model (dopamine_net.DopamineQNet): everything fixed except KC -> MBON.
   - MBON -> action: FIXED opponent readout, one approach (M+) and one avoid (M-) MBON group per action
 
 Dopamine rule (--rule dopamine), online, once per simulator step:
-  DAN signal       delta = r + gamma * max_a' Q(s', a') - Q(s, a)               (clipped to +-1)
+  DAN signal       delta = c*r + gamma * max_a' Q(s', a') - Q(s, a)             (clipped to +-1)
+                   c = --reward_scale (0.1): per-step reward -> about [-0.15, 0.1], leaving the road -> -1,
+                   so returns (~1 with gamma 0.9) fit the range of the fixed readout and delta is rarely clipped
   KC trace         e_a  <- exp(-dt / tau) * e_a ;  e_a += KC(s) for the chosen action a
                    (dt = one simulator step; tau in seconds, so the trace has a real time constant)
   Which DAN fires  delta > 0 (reward, PAM-like)      -> plasticity in the AVOID groups M-_a
@@ -50,6 +52,9 @@ parser.add_argument("--no_homeostasis", action="store_true",
                     help="turn off per-MBON rescaling of total KC input (weights may drift / collapse)")
 parser.add_argument("--gamma", type=float, default=0.9, help="discount (0 = predict immediate reward only)")
 parser.add_argument("--delta_clip", type=float, default=1.0)
+parser.add_argument("--reward_scale", type=float, default=0.1,
+                    help="learning signal uses reward x this (logs keep the unscaled reward). 0.1 puts "
+                         "returns in about [-1, 1], the range the fixed readout's Q values can reach")
 parser.add_argument("--w_max", type=float, default=5.0, help="max synapse weight, x mean initial weight")
 parser.add_argument("--shuffle", action="store_true", help="control: shuffled connectome")
 parser.add_argument("--steps", type=int, default=150_000)
@@ -264,7 +269,7 @@ def weight_stats():
 train_file = open(os.path.join(RUN, "train_log.csv"), "w", newline="")
 train_log = csv.writer(train_file)
 train_log.writerow(["episode", "total_steps", "reward", "length", "epsilon", "mean_loss",
-                    "delta_abs_mean", "w_kc_mbon_change", "w_mean_ratio", "w_frac_zero", "w_frac_max"])
+                    "delta_abs_mean", "delta_clip_frac", "w_kc_mbon_change", "w_mean_ratio", "w_frac_zero", "w_frac_max"])
 eval_file = open(os.path.join(RUN, "eval_log.csv"), "w", newline="")
 eval_log = csv.writer(eval_file)
 eval_log.writerow(["episode", "total_steps", "reward_mean", "reward_sd", "length_mean", "length_sd",
@@ -293,9 +298,9 @@ while step < args.steps:
         if args.rule == "dopamine":
             with torch.no_grad():
                 q_next = q(torch.as_tensor(s2[None], device=device)).max().item()
-            deltas.append(abs(rule.step(layers["kc"][0], a, qv[0, a].item(), r, q_next, term)))
+            deltas.append(abs(rule.step(layers["kc"][0], a, qv[0, a].item(), r * args.reward_scale, q_next, term)))
         else:
-            buf.add(s, a, r, s2, float(term))
+            buf.add(s, a, r * args.reward_scale, s2, float(term))
             if step >= LEARN_START:
                 losses.append(update_gradient())
             if step % TARGET_EVERY == 0:
@@ -310,7 +315,9 @@ while step < args.steps:
     w_mean, w_zero, w_max = weight_stats()
     train_log.writerow([episode, step, round(total, 3), n, round(eps, 4),
                         round(float(np.mean(losses)), 5) if losses else "",
-                        round(float(np.mean(deltas)), 5) if deltas else "", round(w_change, 5),
+                        round(float(np.mean(deltas)), 5) if deltas else "",
+                        round(float(np.mean(np.array(deltas) >= args.delta_clip)), 4) if deltas else "",
+                        round(w_change, 5),
                         round(w_mean, 4), round(w_zero, 4), round(w_max, 4)])
     train_file.flush()
 
