@@ -25,6 +25,7 @@ from matplotlib.patches import FancyBboxPatch, Rectangle
 from scipy import stats
 from gym_duckietown.envs import DuckietownEnv
 from connectome_net import ConnectomeQNet, preprocess
+from dopamine_net import DopamineQNet
 logging.getLogger("gym-duckietown").setLevel(logging.WARNING)
 warnings.filterwarnings("ignore", category=RuntimeWarning)   # wilcoxon on tied/zero differences
 
@@ -53,7 +54,8 @@ device = "cuda" if torch.cuda.is_available() else "cpu"
 DEFAULT_MODELS = [
     ("Baseline", ["connectome"]),
     ("+Inhibition", ["inhibition"]),
-    ("+Dopamine", ["dopamine_compartment"]),
+    ("+Dopamine", ["dopamine"]),
+    ("Dopamine ctrl: gradient", ["dopamine_ctrl_gradient"]),
     ("+Both", ["both"]),
     ("All-trainable", ["all_trainable"]),
     ("Shuffled", ["shuffled"]),
@@ -61,14 +63,15 @@ DEFAULT_MODELS = [
 
 # Internal architecture of each model, for the setup figure.
 # Connection modes: "fixed" (connectome), "gradient", "dopamine". Edit when Aim 1 / Aim 3 models change.
-BASE_ARCH = {"orn_pn": "fixed", "pn_kc": "fixed", "kc_mbon": "gradient", "LN": False, "KC": "top-10%",
+BASE_ARCH = {"cnn": "gradient", "readout": "gradient", "orn_pn": "fixed", "pn_kc": "fixed", "kc_mbon": "gradient", "LN": False, "KC": "top-10%",
              "wiring": "hemibrain"}
 ARCH = {
     "Baseline": {},
     "+Inhibition": {"LN": True, "KC": "APL feedback"},
-    "+Dopamine": {"kc_mbon": "dopamine"},
-    "+Dopamine (global)": {"kc_mbon": "dopamine"},
-    "+Both": {"LN": True, "KC": "APL feedback", "kc_mbon": "dopamine"},
+    # Aim 2 models: frozen CNN (copied from the baseline), fixed opponent MBON readout
+    "+Dopamine": {"cnn": "fixed", "readout": "fixed", "kc_mbon": "dopamine"},
+    "Dopamine ctrl: gradient": {"cnn": "fixed", "readout": "fixed", "kc_mbon": "gradient"},
+    "+Both": {"cnn": "fixed", "readout": "fixed", "LN": True, "KC": "APL feedback", "kc_mbon": "dopamine"},
     "All-trainable": {"orn_pn": "gradient", "pn_kc": "gradient", "wiring": "none (dense)"},
     "Shuffled": {"wiring": "shuffled"},
 }
@@ -86,7 +89,11 @@ def build_net(run_dir):
     shuffle = cfg.get("shuffle") == "True" or name.startswith("shuffled") or "_shuffled" in name
     glom = cfg.get("glom") or ("relu" if name.endswith("_relu") else "sigmoid")
     # connectome weights are buffers, so the checkpoint restores the (shuffled) wiring exactly
-    return ConnectomeQNet(shuffle=shuffle, seed=int(cfg.get("seed", 0)), glom_act=glom).to(device)
+    seed = int(cfg.get("seed", 0))
+    if cfg.get("model") == "dopamine_net":
+        return DopamineQNet(kc_active=float(cfg.get("kc_active", 0.10)), shuffle=shuffle, seed=seed,
+                            glom_act=glom, readout_seed=seed).to(device)
+    return ConnectomeQNet(shuffle=shuffle, seed=seed, glom_act=glom).to(device)
 
 
 def pick_checkpoint(run_dir, which):
@@ -252,19 +259,20 @@ imgs = {}
 
 # ---------------------------------------------------------------- 1. setup
 MODE_COLOR = {"fixed": "#2b6cb0", "gradient": "#dd6b20", "dopamine": "#6b46c1"}
-nodes = [("Camera", "3×40×80"), ("CNN", "trained"), ("Glom", "51"), ("ORN", "2,492"), ("PN", "111"),
+nodes = [("Camera", "3×40×80"), ("CNN", ""), ("Glom", "51"), ("ORN", "2,492"), ("PN", "111"),
          ("KC", "1,742"), ("MBON", "50"), ("Readout", "5 Q")]
 fig, axes = plt.subplots(len(labels), 1, figsize=(12, 1.25 * len(labels) + 0.6), squeeze=False)
 for ax, label in zip(axes[:, 0], labels):
     arch = {**BASE_ARCH, **ARCH.get(label, {})}
-    edges = ["none", "gradient", "fixed", arch["orn_pn"], arch["pn_kc"], arch["kc_mbon"], "gradient"]
+    edges = ["none", arch["cnn"], "fixed", arch["orn_pn"], arch["pn_kc"], arch["kc_mbon"], arch["readout"]]
     xs = np.arange(len(nodes)) * 1.5
     for k, (n, sub) in enumerate(nodes):
         fc = "#fdebd3" if n in ("CNN", "Readout") else ("#eef2f7" if n == "Camera" else "#dbe8f6")
         ax.add_patch(FancyBboxPatch((xs[k] - 0.55, -0.35), 1.1, 0.7, boxstyle="round,pad=0.02,rounding_size=0.08",
                                     fc=fc, ec="#4a5568", lw=0.8))
         ax.text(xs[k], 0.08, n, ha="center", va="center", fontsize=9, fontweight="bold")
-        ax.text(xs[k], -0.17, sub if n != "KC" else arch["KC"], ha="center", va="center", fontsize=7, color="#4a5568")
+        ax.text(xs[k], -0.17, arch["KC"] if n == "KC" else ("trained" if arch["cnn"] == "gradient" else "frozen") if n == "CNN"
+                else ("fixed" if arch["readout"] == "fixed" else sub) if n == "Readout" else sub, ha="center", va="center", fontsize=7, color="#4a5568")
     for k, mode in enumerate(edges):
         if mode == "none":
             ax.annotate("", (xs[k + 1] - 0.57, 0), (xs[k] + 0.57, 0),
@@ -277,9 +285,12 @@ for ax, label in zip(axes[:, 0], labels):
     if arch["KC"] == "APL feedback":
         ax.text(xs[5], 0.5, "APL ⊣", ha="center", fontsize=8, color="#c53030", fontweight="bold")
     net = nets[label]
-    n_grad = sum(p.numel() for p in net.parameters() if p.requires_grad and (arch["kc_mbon"] != "dopamine"
-                                                                             or p is not getattr(net, "W_kc_mbon", None)))
-    n_dopa = int(net.mask_kc_mbon.sum()) if arch["kc_mbon"] == "dopamine" and hasattr(net, "mask_kc_mbon") else 0
+    n_syn = int(net.mask_kc_mbon.sum()) if hasattr(net, "mask_kc_mbon") else 0   # KC -> MBON synapses
+    count = lambda mod: sum(p.numel() for p in mod.parameters())
+    n_grad = (count(net.cnn) if arch["cnn"] == "gradient" else 0) \
+        + (count(net.readout) if arch["readout"] == "gradient" else 0) \
+        + (n_syn if arch["kc_mbon"] == "gradient" else 0)
+    n_dopa = n_syn if arch["kc_mbon"] == "dopamine" else 0
     info = f"wiring: {arch['wiring']}\ngradient params: {n_grad:,}" + (f"\ndopamine synapses: {n_dopa:,}" if n_dopa else "")
     ax.text(-1.0, 0, label, ha="right", va="center", fontsize=11, fontweight="bold", color=color[label])
     ax.text(xs[-1] + 0.8, 0, info, ha="left", va="center", fontsize=7.5, color="#4a5568")

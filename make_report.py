@@ -125,13 +125,19 @@ if any(len(ev) for _, ev, _ in runs.values()):
 
 dopa = {n: t for n, (t, _, _) in runs.items() if "w_kc_mbon_change" in t}
 if dopa:
-    fig, ax = plt.subplots(1, 2, figsize=(12, 3.5))
+    fig, ax = plt.subplots(1, 3, figsize=(16, 3.5))
     for name, train in dopa.items():
         col = color[name]
-        ax[0].plot(train.episode, train.delta_abs_mean.rolling(args.window, min_periods=1).mean(), color=col, label=name)
+        if train.delta_abs_mean.notna().any():
+            ax[0].plot(train.episode, train.delta_abs_mean.rolling(args.window, min_periods=1).mean(), color=col, label=name)
         ax[1].plot(train.episode, 100 * train.w_kc_mbon_change, color=col, label=name)
+        if "w_frac_zero" in train:
+            ax[2].plot(train.episode, 100 * train.w_frac_zero, color=col, label=f"{name}: at 0")
+            ax[2].plot(train.episode, 100 * train.w_frac_max, color=col, ls="--", label=f"{name}: at max")
     ax[0].set(title="Dopamine signal |δ| (per-episode mean)", xlabel="Episode")
     ax[1].set(title="KC→MBON weight change from start (%)", xlabel="Episode")
+    ax[2].set(title="KC→MBON synapses at 0 / at max (%)", xlabel="Episode")
+    ax[2].legend(fontsize=7)
     ax[0].legend(fontsize=8)
     for a in ax: a.spines[["top", "right"]].set_visible(False)
     figs.append(fig_to_img(fig))

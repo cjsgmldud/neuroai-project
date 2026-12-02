@@ -1,47 +1,68 @@
-"""Aim 2: KC -> MBON weights learned by a dopamine (three-factor) rule instead of gradients.
+"""Aim 2: KC -> MBON learned by a dopamine rule (revised after the 12/1 feedback).
 
-Same task, network, DQN settings, evaluation and convergence criterion as train_connectome.py.
-What changes:
-  - W_kc_mbon is frozen for the optimizer. It is changed only by the dopamine rule, once per
-    environment step (online, like a real synapse), not from the replay buffer.
-  - The CNN encoder and the readout are still trained by gradient (DQN loss), as in the baseline.
+Model (dopamine_net.DopamineQNet): everything fixed except KC -> MBON.
+  - CNN encoder: frozen, copied from a trained baseline run (--cnn), or random (--cnn random)
+  - connectome ORN -> PN -> KC: fixed, KC sparsity top --kc_active
+  - MBON -> action: FIXED opponent readout, one approach (M+) and one avoid (M-) MBON group per action
 
-Dopamine rule (per step t, chosen action a):
-  DAN signal (TD error)     delta = r + gamma * max_a' Q_target(s', a') - Q(s, a)    (clipped)
-  Compartment signal        d_j   = delta * c_j
-      --dan compartment:    c_j = dQ(s,a)/dMBON_j  (each MBON compartment gets a DAN signal
-                                  signed by how that MBON drives the chosen action)
-      --dan global:         c_j = 1                (one dopamine signal for all compartments)
-  Eligibility trace         e_ij <- gamma * lambda * e_ij + KC_i * [MBON_j > 0] * c_j
-  Weight change             dW_ij = eta * w_scale * delta * e_ij / max|e|
-                            then W >= 0 and only on connectome synapses
-  eta is relative: with delta = 1, the most eligible synapse changes by eta x (mean synapse weight).
-  Note: with --dan compartment, e_ij * delta is the semi-gradient TD(lambda) step for this layer,
-  computed from local factors only (pre KC, post MBON gate, compartment dopamine).
+Dopamine rule (--rule dopamine), online, once per simulator step:
+  DAN signal       delta = r + gamma * max_a' Q(s', a') - Q(s, a)               (clipped to +-1)
+  KC trace         e_a  <- exp(-dt / tau) * e_a ;  e_a += KC(s) for the chosen action a
+                   (dt = one simulator step; tau in seconds, so the trace has a real time constant)
+  Which DAN fires  delta > 0 (reward, PAM-like)      -> plasticity in the AVOID groups M-_a
+                   delta < 0 (punishment, PPL1-like) -> plasticity in the APPROACH groups M+_a
+  Plasticity in a targeted compartment (Berry et al. 2018; Cohn et al. 2015):
+                   KC active with dopamine  -> depression   (LTD)
+                   KC silent with dopamine  -> potentiation (LTP, small)
+      dW_ij = -eta * w_ref * |delta| * (e_hat_ai - kappa * mean_k e_hat_ak)   j in the targeted group of action a
+      e_hat = e / max(e)  (0 for actions not taken recently, so their compartments do not change)
+  Result: a rewarded action loses "avoid" drive, a punished action loses "approach" drive.
+  Depression alone (kappa = 0) drives every synapse toward 0. With kappa = 1 the potentiation of
+  silent KCs exactly balances the depression of active KCs, so the total KC input to each
+  compartment is conserved: learning redistributes weight toward/away from the active KCs
+  instead of erasing it. Because synapses stop at 0, this balance is only approximate, so by
+  default each MBON's total KC input is also rescaled to its starting value after every update
+  (homeostatic synaptic scaling; --no_homeostasis turns it off). W is kept in [0, w_max].
+  Ablation of the "weights converge to 0" problem: --kappa 0 --no_homeostasis
+
+Control (--rule gradient): the SAME model and fixed readout, but KC -> MBON trained by DQN gradients
+(replay buffer + target network). Comparing the two isolates the learning rule.
 """
-import os, csv, time, random, argparse, logging
+import os, csv, math, time, random, argparse, logging
 import numpy as np
 import torch
 import torch.nn.functional as F
 from gym_duckietown.envs import DuckietownEnv
-from connectome_net import ConnectomeQNet, preprocess
+from connectome_net import preprocess
+from dopamine_net import DopamineQNet
 logging.getLogger("gym-duckietown").setLevel(logging.WARNING)
 
 parser = argparse.ArgumentParser()
+parser.add_argument("--rule", choices=["dopamine", "gradient"], default="dopamine")
+parser.add_argument("--cnn", default="runs/connectome/checkpoints/final.pt",
+                    help="checkpoint to copy the (frozen) CNN from, or 'random'")
+parser.add_argument("--kc_active", type=float, default=0.10, help="fraction of KCs active (APL-like top-k)")
+parser.add_argument("--eta", type=float, default=0.05, help="dopamine learning rate, relative to mean weight")
+parser.add_argument("--kappa", type=float, default=1.0,
+                    help="silent-KC potentiation: 1 = balances depression (weight conserved), 0 = depression only")
+parser.add_argument("--tau", type=float, default=0.5, help="KC eligibility trace time constant (seconds)")
+parser.add_argument("--no_homeostasis", action="store_true",
+                    help="turn off per-MBON rescaling of total KC input (weights may drift / collapse)")
+parser.add_argument("--gamma", type=float, default=0.9, help="discount (0 = predict immediate reward only)")
+parser.add_argument("--delta_clip", type=float, default=1.0)
+parser.add_argument("--w_max", type=float, default=5.0, help="max synapse weight, x mean initial weight")
 parser.add_argument("--shuffle", action="store_true", help="control: shuffled connectome")
 parser.add_argument("--steps", type=int, default=150_000)
 parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--glom", choices=["sigmoid", "relu"], default="sigmoid")
-parser.add_argument("--dan", choices=["compartment", "global"], default="compartment")
-parser.add_argument("--eta", type=float, default=0.01, help="dopamine learning rate (relative)")
-parser.add_argument("--lam", type=float, default=0.8, help="eligibility trace decay lambda")
-parser.add_argument("--delta_clip", type=float, default=1.0)
 parser.add_argument("--name", default=None, help="run folder name (default: built from options)")
 args = parser.parse_args()
 
 BASE = os.path.dirname(os.path.abspath(__file__))
-run_name = args.name or ("dopamine_" + args.dan + ("_shuffled" if args.shuffle else "")
-                         + ("_relu" if args.glom == "relu" else ""))
+run_name = args.name or ("dopamine" if args.rule == "dopamine" else "dopamine_ctrl_gradient") \
+    + (f"_kc{round(100 * args.kc_active)}" if args.kc_active != 0.10 else "") \
+    + ("_shuffled" if args.shuffle else "") + ("_relu" if args.glom == "relu" else "") \
+    + ("_randcnn" if args.cnn == "random" else "") + (f"_s{args.seed}" if args.seed else "")
 RUN = os.path.join(BASE, "runs", run_name)
 CKPT = os.path.join(RUN, "checkpoints")
 os.makedirs(CKPT, exist_ok=True)
@@ -50,14 +71,12 @@ os.makedirs(CKPT, exist_ok=True)
 SPEED = 0.2
 STEERS = [-2.0, -1.0, 0.0, 1.0, 2.0]
 MAX_LEN = 500
-# DQN (same as train_connectome.py)
-GAMMA, BATCH, LR = 0.99, 64, 1e-4
-BUFFER, LEARN_START = 50_000, 5_000
+# Exploration, evaluation and convergence (same as train_connectome.py)
 EPS_START, EPS_END, EPS_DECAY = 1.0, 0.05, 60_000
-TARGET_EVERY = 2_000
-# Evaluation and convergence (same as train_connectome.py)
 EVAL_EVERY, EVAL_EPISODES, EVAL_SEED = 50, 5, 999_000
 CONVERGE_LEN, CONVERGE_STREAK = 0.95 * MAX_LEN, 3
+# Gradient control only (same DQN settings as train_connectome.py)
+BATCH, LR, BUFFER, LEARN_START, TARGET_EVERY = 64, 1e-4, 50_000, 5_000, 2_000
 
 random.seed(args.seed); np.random.seed(args.seed); torch.manual_seed(args.seed)
 device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -115,67 +134,100 @@ class Replay:
                 for x in (self.s, self.a, self.r, self.s2, self.d)]
 
 
-class DopamineRule:
-    """Three-factor update of q.W_kc_mbon: presynaptic KC trace x postsynaptic gate x DAN signal."""
-
-    def __init__(self, net):
-        self.net = net
-        self.trace = torch.zeros_like(net.W_kc_mbon)
-        W = net.W_kc_mbon.detach()
-        self.w_scale = W[net.mask_kc_mbon > 0].mean().item()   # mean synapse weight at start
-
-    def credit(self, mbon, a):
-        if args.dan == "global":
-            return torch.ones_like(mbon[0])
-        m = mbon.detach().clone().requires_grad_(True)
-        (g,) = torch.autograd.grad(self.net.readout(m)[0, a], m)   # readout only, no parameter grads
-        return g[0]
-
-    def step(self, layers, a, q_sa, r, s2, term):
-        kc, mbon = layers["kc"][0], layers["mbon"][0]
-        c = self.credit(layers["mbon"], a) * (mbon > 0).float()
-        self.trace.mul_(GAMMA * args.lam).add_(torch.outer(kc, c))
-        with torch.no_grad():
-            q_next = q_target(torch.as_tensor(s2[None], device=device)).max().item()
-        delta = r + GAMMA * (1.0 - float(term)) * q_next - q_sa
-        delta = float(np.clip(delta, -args.delta_clip, args.delta_clip))
-        peak = self.trace.abs().max()
-        if peak > 0:
-            with torch.no_grad():
-                W = self.net.W_kc_mbon
-                W.add_(args.eta * self.w_scale * delta * self.trace / peak)
-                W.mul_(self.net.mask_kc_mbon).clamp_(min=0.0)
-        return delta
-
-    def reset(self):
-        self.trace.zero_()
+def make_net():
+    return DopamineQNet(n_actions=len(STEERS), kc_active=args.kc_active, shuffle=args.shuffle, seed=args.seed,
+                        glom_act=args.glom, readout_seed=args.seed,
+                        train_kc_mbon_by_gradient=args.rule == "gradient").to(device)
 
 
 env = DuckietownEnv(seed=args.seed, map_name="loop_empty", domain_rand=False,
                     camera_width=160, camera_height=120)
+DT = getattr(env, "delta_time", 1 / 30)          # seconds per simulator step
+TRACE_DECAY = math.exp(-DT / args.tau)
 task = LaneTask(env)
-q = ConnectomeQNet(shuffle=args.shuffle, seed=args.seed, glom_act=args.glom).to(device)
-q_target = ConnectomeQNet(shuffle=args.shuffle, seed=args.seed, glom_act=args.glom).to(device)
-q_target.load_state_dict(q.state_dict())
-for net in (q, q_target):
-    net.W_kc_mbon.requires_grad_(False)                  # KC -> MBON: dopamine rule only
-params = [p for p in q.parameters() if p.requires_grad]  # CNN + readout
-opt = torch.optim.Adam(params, lr=LR)
-buf = Replay(BUFFER, (3, 40, 80))
-dopamine = DopamineRule(q)
+q = make_net()
+
+# Frozen CNN: copy from a trained baseline run
+if args.cnn != "random":
+    path = args.cnn if os.path.isabs(args.cnn) else os.path.join(BASE, args.cnn)
+    if not os.path.exists(path):
+        raise SystemExit(f"CNN checkpoint not found: {path}\nTrain the baseline first "
+                         f"(python train_connectome.py) or use --cnn random")
+    state = torch.load(path, map_location=device)
+    q.cnn.load_state_dict({k[4:]: v for k, v in state.items() if k.startswith("cnn.")})
+
+# Readout gain: average MBON activity x gain = 1, measured on random-action driving
+with torch.no_grad():
+    CAL_SEED = 500_000 + 1_000 * args.seed            # separate from training/eval/test starts
+    acts, s = [], task.reset(CAL_SEED)
+    for _ in range(300):
+        _, L = q(torch.as_tensor(s[None], device=device), return_layers=True)
+        acts.append(L["mbon"].mean().item())
+        s, _, term, trunc, _ = task.step(random.randrange(len(STEERS)))
+        if term or trunc:
+            s = task.reset(CAL_SEED + len(acts))
+    q.readout.gain.fill_(1.0 / max(np.mean(acts), 1e-8))
+
 W_start = q.W_kc_mbon.detach().clone()
+MASK = q.mask_kc_mbon
+W_REF = W_start[MASK > 0].mean().item()
+W_MAX = args.w_max * W_REF
+COL_TOTAL = W_start.sum(0)                         # starting total KC input of each MBON
 
 
-def update():
+def constrain(W):
+    """Connectome synapses only, 0 <= w <= w_max, and (default) each MBON's total input kept constant."""
+    W.mul_(MASK).clamp_(0.0, W_MAX)
+    if not args.no_homeostasis:
+        W.mul_(COL_TOTAL / W.sum(0).clamp_min(1e-12))
+        W.clamp_(max=W_MAX)
+
+
+class DopamineRule:
+    def __init__(self):
+        self.e = torch.zeros(len(STEERS), W_start.shape[0], device=device)   # KC trace per action
+
+    def reset(self):
+        self.e.zero_()
+
+    def step(self, kc, a, q_sa, r, q_next, term):
+        self.e.mul_(TRACE_DECAY)
+        self.e[a] += kc
+        delta = r + args.gamma * (1.0 - float(term)) * q_next - q_sa
+        delta = float(np.clip(delta, -args.delta_clip, args.delta_clip))
+        peak = self.e.max()
+        if peak <= 0 or delta == 0:
+            return delta
+        e_hat = self.e / peak                                        # (actions, KCs), 0..1
+        plast = e_hat - args.kappa * e_hat.mean(1, keepdim=True)     # >0: LTD (active KC), <0: LTP (silent KC)
+        target = q.readout.minus if delta > 0 else q.readout.plus    # (actions, MBONs)
+        with torch.no_grad():
+            W = q.W_kc_mbon
+            W.add_(-args.eta * W_REF * abs(delta) * plast.T @ target)
+            constrain(W)
+        return delta
+
+
+rule = DopamineRule()
+if args.rule == "gradient":
+    q_target = make_net()
+    q_target.load_state_dict(q.state_dict())
+    opt = torch.optim.Adam([q.W_kc_mbon], lr=LR)
+    buf = Replay(BUFFER, (3, 40, 80))
+
+
+def update_gradient():
     S, A, R, S2, D = buf.sample(BATCH)
     with torch.no_grad():
-        target = R + GAMMA * (1 - D) * q_target(S2).max(1).values
+        target = R + args.gamma * (1 - D) * q_target(S2).max(1).values
     pred = q(S).gather(1, A[:, None]).squeeze(1)
     loss = F.smooth_l1_loss(pred, target)
     opt.zero_grad()
     loss.backward()
-    torch.nn.utils.clip_grad_norm_(params, 10.0)
+    torch.nn.utils.clip_grad_norm_([q.W_kc_mbon], 10.0)
     opt.step()
+    with torch.no_grad():
+        constrain(q.W_kc_mbon)                      # same constraints as the dopamine rule
     return loss.item()
 
 
@@ -204,19 +256,25 @@ def evaluate():
             np.mean(devs) if devs else np.nan, np.mean(heads) if heads else np.nan)
 
 
+def weight_stats():
+    W = q.W_kc_mbon.detach()[MASK > 0]
+    return W.mean().item() / W_REF, (W <= 0).float().mean().item(), (W >= W_MAX).float().mean().item()
+
+
 train_file = open(os.path.join(RUN, "train_log.csv"), "w", newline="")
 train_log = csv.writer(train_file)
 train_log.writerow(["episode", "total_steps", "reward", "length", "epsilon", "mean_loss",
-                    "delta_abs_mean", "w_kc_mbon_change"])
+                    "delta_abs_mean", "w_kc_mbon_change", "w_mean_ratio", "w_frac_zero", "w_frac_max"])
 eval_file = open(os.path.join(RUN, "eval_log.csv"), "w", newline="")
 eval_log = csv.writer(eval_file)
 eval_log.writerow(["episode", "total_steps", "reward_mean", "reward_sd", "length_mean", "length_sd",
                    "lane_dev_mean", "heading_sd"])
 with open(os.path.join(RUN, "config.txt"), "w") as f:
-    f.write("\n".join(f"{k}: {v}" for k, v in vars(args).items()) + "\n")
+    f.write("model: dopamine_net\n" + "\n".join(f"{k}: {v}" for k, v in vars(args).items())
+            + f"\ndt: {DT}\ntrace_decay: {TRACE_DECAY}\nreadout_gain: {q.readout.gain.item()}\n")
 
-print(f"Run: {RUN} | device: {device} | dan: {args.dan} | eta: {args.eta} | lambda: {args.lam} "
-      f"| steps: {args.steps:,}")
+print(f"Run: {RUN} | rule: {args.rule} | CNN: {args.cnn} | KC active: {args.kc_active} | "
+      f"trace tau {args.tau}s (decay {TRACE_DECAY:.3f}/step) | steps: {args.steps:,}")
 step, episode = 0, 0
 streak, streak_start, converged_at = 0, None, None
 ep_rewards, ep_lengths = [], []
@@ -224,7 +282,7 @@ t0 = time.time()
 
 while step < args.steps:
     s = task.reset(args.seed * 100_000 + episode)
-    dopamine.reset()
+    rule.reset()
     total, n, losses, deltas = 0.0, 0, [], []
     while True:
         eps = max(EPS_END, EPS_START - step / EPS_DECAY * (EPS_START - EPS_END))
@@ -232,28 +290,34 @@ while step < args.steps:
             qv, layers = q(torch.as_tensor(s[None], device=device), return_layers=True)
         a = random.randrange(len(STEERS)) if random.random() < eps else int(qv.argmax())
         s2, r, term, trunc, _ = task.step(a)
-        buf.add(s, a, r, s2, float(term))
-        if step >= LEARN_START:
-            deltas.append(abs(dopamine.step(layers, a, qv[0, a].item(), r, s2, term)))
-            losses.append(update())
+        if args.rule == "dopamine":
+            with torch.no_grad():
+                q_next = q(torch.as_tensor(s2[None], device=device)).max().item()
+            deltas.append(abs(rule.step(layers["kc"][0], a, qv[0, a].item(), r, q_next, term)))
+        else:
+            buf.add(s, a, r, s2, float(term))
+            if step >= LEARN_START:
+                losses.append(update_gradient())
+            if step % TARGET_EVERY == 0:
+                q_target.load_state_dict(q.state_dict())
         s = s2; total += r; n += 1; step += 1
-        if step % TARGET_EVERY == 0:
-            q_target.load_state_dict(q.state_dict())
         if term or trunc:
             break
 
     episode += 1
     ep_rewards.append(total); ep_lengths.append(n)
-    w_change = ((q.W_kc_mbon - W_start).abs().sum() / W_start.abs().sum()).item()
+    w_change = ((q.W_kc_mbon.detach() - W_start).abs().sum() / W_start.abs().sum()).item()
+    w_mean, w_zero, w_max = weight_stats()
     train_log.writerow([episode, step, round(total, 3), n, round(eps, 4),
                         round(float(np.mean(losses)), 5) if losses else "",
-                        round(float(np.mean(deltas)), 5) if deltas else "", round(w_change, 5)])
+                        round(float(np.mean(deltas)), 5) if deltas else "", round(w_change, 5),
+                        round(w_mean, 4), round(w_zero, 4), round(w_max, 4)])
     train_file.flush()
 
     if episode % 10 == 0:
         print(f"ep {episode:5d} | steps {step:7d} | eps {eps:.2f} | "
               f"reward {np.mean(ep_rewards[-10:]):7.1f} | length {np.mean(ep_lengths[-10:]):5.0f} | "
-              f"|delta| {np.mean(deltas) if deltas else 0:.3f} | W change {100 * w_change:5.1f}% | "
+              f"W mean x{w_mean:.2f}, zero {100 * w_zero:4.1f}%, max {100 * w_max:4.1f}% | "
               f"{(time.time() - t0) / 60:5.1f} min", flush=True)
 
     if episode % EVAL_EVERY == 0:
