@@ -1,6 +1,7 @@
 """Train several models, one after another or several at once, each with its own log file.
 
-  python run_experiments.py                                   # all 8 conditions, seed 0, one at a time
+  python run_experiments.py --tag g99 --gamma 0.99 --reward_scale 0.01 --parallel 3   # round 2 (all conditions)
+  python run_experiments.py                                   # all conditions, seed 0, one at a time
   python run_experiments.py --parallel 3                      # 3 trainings at the same time
   python run_experiments.py --models baseline apl_topk --seeds 0 1 2 --parallel 3
   python run_experiments.py --part 1/2 --parallel 3           # first half of the list (computer 1)
@@ -26,7 +27,12 @@ ALL = [  # (name, train.py arguments)
     ("ln_apl_conn", ["--model", "ln_apl_conn"]),
     ("baseline_dopamine", ["--model", "baseline", "--rule", "dopamine"]),
     ("all_trainable", ["--model", "all_trainable"]),
+    # added in round 2
+    ("apl_topk_dopamine", ["--model", "apl_topk", "--rule", "dopamine"]),        # Aim 2 on the sparse model
+    ("all_trainable_rs01", ["--model", "all_trainable", "--reward_scale", "0.1"]),  # Aim 3: reward-scale sweep
+    ("all_trainable_rs1", ["--model", "all_trainable", "--reward_scale", "1.0"]),   #   (its readout is trained, not fixed)
 ]
+# Options in an entry (e.g. its own --reward_scale) override the options given on the command line.
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--models", nargs="*", default=[n for n, _ in ALL])
@@ -51,8 +57,8 @@ if unknown:
 threads = args.threads if args.threads is not None else (2 if args.parallel > 1 else 0)
 
 tag = f"_{args.tag}" if args.tag else ""
-jobs = [(f"{n}{tag}_s{s}", a + ["--seed", str(s), "--steps", str(args.steps), "--threads", str(threads),
-                               "--name", f"{n}{tag}_s{s}"] + train_extra)
+jobs = [(f"{n}{tag}_s{s}", ["--seed", str(s), "--steps", str(args.steps), "--threads", str(threads),
+                            "--name", f"{n}{tag}_s{s}"] + train_extra + a)
         for s in args.seeds for n, a in ALL if n in args.models]
 k, n = map(int, args.part.split("/"))
 jobs = jobs[k - 1::n]

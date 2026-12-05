@@ -37,7 +37,8 @@ SUFFIX = "_dr" if args.domain_rand else ""
 device = "cuda" if torch.cuda.is_available() else "cpu"
 
 runs = args.runs or sorted(os.path.basename(os.path.dirname(p)) for p in glob.glob(os.path.join(RUNS, "*", "config.json")))
-UNTAGGED = {"baseline", "apl_topk", "apl_conn", "ln", "ln_apl_topk", "ln_apl_conn", "baseline_dopamine", "all_trainable"}
+UNTAGGED = {"baseline", "apl_topk", "apl_conn", "ln", "ln_apl_topk", "ln_apl_conn", "baseline_dopamine", "all_trainable",
+            "apl_topk_dopamine", "all_trainable_rs01", "all_trainable_rs1"}
 if args.tag and not args.runs:
     labels = {r: re.sub(r"_s\d+$", "", r) for r in runs}
     if args.tag == "none":
