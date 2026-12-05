@@ -12,7 +12,52 @@ simple lane-following task in the Duckietown simulator?
 
 Proposal: [docs/Proposal_Presentation.pdf](docs/Proposal_Presentation.pdf)
 
-## Files
+## Final comparison (new pipeline)
+
+All models share one frozen CNN encoder (trained once on a neutral task), the fixed hemibrain
+ORN -> PN -> KC wiring, a fixed opponent MBON readout, the same task, budget and test starts.
+They differ only in what each aim changes:
+
+| Model (`--model`) | APL (KC inhibition) | LN (AL normalization) | KC -> MBON learning | Trained |
+|---|---|---|---|---|
+| `baseline` | none | no | gradient | KC -> MBON only |
+| `apl_topk` (Aim 1) | top 10% (k-winners-take-all) | no | gradient | KC -> MBON only |
+| `apl_conn` (Aim 1) | hemibrain KC <-> APL weights, gain set for 10% active | no | gradient | KC -> MBON only |
+| `ln` (Aim 1) | none | divisive normalization (Olsen 2010) | gradient | KC -> MBON only |
+| `ln_apl_topk`, `ln_apl_conn` (Aim 1) | as above | yes | gradient | KC -> MBON only |
+| `baseline --rule dopamine` (Aim 2) | none | no | dopamine rule | KC -> MBON only |
+| `all_trainable` (Aim 3) | none | no | gradient | all layers (dense), readout |
+
+| File | Purpose |
+|---|---|
+| `common.py` | Task settings shared by everything (speed, steering levels, reward, seeds, simulator with the robot's fisheye lens) |
+| `pretrain_encoder.py` | Trains the shared CNN to predict lane distance/heading from images (domain randomization on); writes `runs/encoder/encoder.pt` |
+| `download_apl.py` | Downloads APL and KC <-> APL synapses (run once in the `conn` environment) |
+| `bio_net.py` | `BioQNet`: every model above, built from a config (`PRESETS`), with calibration of LN sigma, APL gain and readout gain |
+| `train.py` | Trains one model (`--model`, `--rule gradient|dopamine`, `--seed`); writes `runs/<model>_s<seed>/` |
+| `run_experiments.py` | Trains a list of models in sequence; `--part 1/2` and `--part 2/2` split them across two computers |
+| `evaluate_models.py` | Final test: same 20 held-out starts for all; success, steps, lane deviation, heading SD, KC sparsity, convergence, 95% CIs, paired vs baseline |
+| `export_model.py` | Exports a trained model for the Duckiebot (`policy.npz`, NumPy only) and checks it matches PyTorch |
+| `duckiebot/` | `fly_policy.py` (NumPy policy), `fly_policy_node.py` (ROS node: camera -> driving command), `offline_check.py` (run policies on a recorded robot video) |
+| `tests/test_models.py` | Offline tests with a fake connectome (no simulator needed) |
+
+Order:
+
+```
+conda activate conn && python download_apl.py           # once (for the apl_conn models)
+conda activate dt
+python tests/test_models.py                             # quick check, no simulator
+python pretrain_encoder.py                              # ~40k frames; check val R2 at the end
+python run_experiments.py --part 1/2                    # computer 1   (or: python train.py --model ...)
+python run_experiments.py --part 2/2                    # computer 2
+python evaluate_models.py                               # -> runs/comparison/
+python export_model.py --run apl_topk_s0                # -> runs/apl_topk_s0/export/policy.npz
+python duckiebot/offline_check.py --video robot_lane.mp4 --policies runs/*/export/policy.npz
+```
+
+Runs need the same `runs/encoder/encoder.pt` on both computers (copy it; `*.pt` files are not in git).
+
+## Files (earlier work)
 
 | File | Purpose |
 |---|---|
