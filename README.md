@@ -48,8 +48,8 @@ conda activate conn && python download_apl.py           # once (for the apl_conn
 conda activate dt
 python tests/test_models.py                             # quick check, no simulator
 python pretrain_encoder.py                              # ~40k frames; check val R2 at the end
-python run_experiments.py --part 1/2                    # computer 1   (or: python train.py --model ...)
-python run_experiments.py --part 2/2                    # computer 2
+python run_experiments.py --part 1/2 --parallel 3       # computer 1, 3 trainings at once (or: python train.py --model ...)
+python run_experiments.py --part 2/2 --parallel 3       # computer 2
 python evaluate_models.py                               # -> runs/comparison/
 python export_model.py --run apl_topk_s0                # -> runs/apl_topk_s0/export/policy.npz
 python duckiebot/offline_check.py --video robot_lane.mp4 --policies runs/*/export/policy.npz

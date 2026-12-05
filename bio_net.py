@@ -170,9 +170,16 @@ class BioQNet(nn.Module):
             return torch.relu(kc_in - self.apl_gain * self.w_apl_kc * apl[:, None])
         return torch.relu(kc_in)
 
+    def encode(self, x):
+        """Camera input (uint8) -> 51 glomerulus values. The CNN is frozen, so the same image always gives
+        the same values: the training script stores these in its replay buffer instead of images."""
+        return self.cnn(x.float() / 255.0)
+
     def forward(self, x, return_layers=False, noise=True):
-        x = x.float() / 255.0
-        glom = self.cnn(x)
+        return self.forward_from_glom(self.encode(x), return_layers, noise)
+
+    def forward_from_glom(self, glom, return_layers=False, noise=True):
+        """Everything after the encoder: ORN noise, LN, connectome, APL, KC -> MBON, readout."""
         orn = glom[:, self.orn_glom]
         if noise and self.cfg["orn_noise"] > 0:
             orn = orn + self.cfg["orn_noise"] * torch.randn_like(orn)

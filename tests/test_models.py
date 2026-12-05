@@ -65,6 +65,10 @@ def main():
             frac = (L["kc"] > 0).float().mean().item()
             if cfg["apl"] != "none":
                 assert abs(frac - cfg["kc_active"]) < 0.03, (preset, frac)
+            # replay-buffer path (stored glomerulus values) == full forward from the image
+            with torch.no_grad():
+                assert torch.allclose(net(frames, noise=False),
+                                      net.forward_from_glom(net.encode(frames), noise=False), atol=1e-6), preset
             # checkpoint round-trip
             net2 = BioQNet(cfg, connectome_dir=d)
             net2.load_state_dict(net.state_dict())

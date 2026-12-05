@@ -35,6 +35,7 @@ parser.add_argument("--domain_rand", type=int, default=1, help="1 = simulator do
 parser.add_argument("--steps", type=int, default=150_000)
 parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--name", default=None, help="run folder name (default: built from options)")
+parser.add_argument("--threads", type=int, default=0, help="CPU threads for PyTorch (0 = default; 1-2 when running several trainings at once)")
 # model overrides
 parser.add_argument("--kc_active", type=float, default=None)
 parser.add_argument("--ln_m", type=float, default=None)
@@ -72,6 +73,8 @@ CONVERGE_LEN, CONVERGE_STREAK = 0.95 * MAX_LEN, 3
 BATCH, BUFFER, LEARN_START, TARGET_EVERY = 64, 50_000, 5_000, 2_000
 
 random.seed(args.seed); np.random.seed(args.seed); torch.manual_seed(args.seed)
+if args.threads > 0:
+    torch.set_num_threads(args.threads)
 device = "cuda" if torch.cuda.is_available() else "cpu"
 
 env = make_env(seed=args.seed, domain_rand=args.domain_rand)
@@ -148,8 +151,11 @@ class DopamineRule:
 
 
 class Replay:
+    """Stores the 51 glomerulus values of each state (the CNN is frozen), not the camera image:
+    ~190x less memory, and learning updates skip the CNN."""
+
     def __init__(self, n, shape):
-        self.s = np.zeros((n, *shape), np.uint8)
+        self.s = np.zeros((n, *shape), np.float32)
         self.s2 = np.zeros_like(self.s)
         self.a = np.zeros(n, np.int64)
         self.r = np.zeros(n, np.float32)
@@ -172,14 +178,14 @@ if args.rule == "gradient":
     q_target = BioQNet(cfg).to(device)
     q_target.load_state_dict(q.state_dict())
     opt = torch.optim.Adam(params, lr=args.lr)
-    buf = Replay(BUFFER, (3, 40, 80))
+    buf = Replay(BUFFER, (q.cnn[-2].out_features,))
 
 
 def update_gradient():
     S, A, R, S2, D = buf.sample(BATCH)
     with torch.no_grad():
-        target = R + args.gamma * (1 - D) * q_target(S2).max(1).values
-    pred = q(S).gather(1, A[:, None]).squeeze(1)
+        target = R + args.gamma * (1 - D) * q_target.forward_from_glom(S2).max(1).values
+    pred = q.forward_from_glom(S).gather(1, A[:, None]).squeeze(1)
     loss = F.smooth_l1_loss(pred, target)
     opt.zero_grad()
     loss.backward()
@@ -240,26 +246,30 @@ t0 = time.time()
 
 while step < args.steps:
     s = task.reset(args.seed * 100_000 + episode)
+    with torch.no_grad():
+        g = q.encode(torch.as_tensor(s[None], device=device))      # glomerulus values of the current state
     if rule:
         rule.reset()
     total, n, losses, deltas = 0.0, 0, [], []
     while True:
         eps = max(EPS_END, EPS_START - step / EPS_DECAY * (EPS_START - EPS_END))
         with torch.no_grad():
-            qv, layers = q(torch.as_tensor(s[None], device=device), return_layers=True)
+            qv, layers = q.forward_from_glom(g, return_layers=True)
         a = random.randrange(len(STEERS)) if random.random() < eps else int(qv.argmax())
         s2, r, term, trunc, _ = task.step(a)
+        with torch.no_grad():
+            g2 = q.encode(torch.as_tensor(s2[None], device=device))  # CNN runs once per camera frame
         if rule:
             with torch.no_grad():
-                q_next = q(torch.as_tensor(s2[None], device=device)).max().item()
+                q_next = q.forward_from_glom(g2).max().item()
             deltas.append(abs(rule.step(layers["kc"][0], a, qv[0, a].item(), r * args.reward_scale, q_next, term)))
         else:
-            buf.add(s, a, r * args.reward_scale, s2, float(term))
+            buf.add(g[0].cpu().numpy(), a, r * args.reward_scale, g2[0].cpu().numpy(), float(term))
             if step >= LEARN_START:
                 losses.append(update_gradient())
             if step % TARGET_EVERY == 0:
                 q_target.load_state_dict(q.state_dict())
-        s = s2; total += r; n += 1; step += 1
+        s, g = s2, g2; total += r; n += 1; step += 1
         if term or trunc:
             break
 
