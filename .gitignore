@@ -7,3 +7,8 @@ runs/*/checkpoints/
 runs/*/videos/
 *.pt
 *.mp4
+
+# results archives and exports: keep logs/CSVs, skip large binaries
+**/checkpoints/
+*.ts
+*.npz

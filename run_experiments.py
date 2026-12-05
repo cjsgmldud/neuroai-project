@@ -5,6 +5,9 @@
   python run_experiments.py --models baseline apl_topk --seeds 0 1 2 --parallel 3
   python run_experiments.py --part 1/2 --parallel 3           # first half of the list (computer 1)
   python run_experiments.py --part 2/2 --parallel 3           # second half (computer 2)
+  python run_experiments.py --models apl_topk baseline --tag g99 --gamma 0.99 --reward_scale 0.01 --parallel 3
+                                                              # any train.py option is passed on; --tag keeps these
+                                                              # runs separate: runs/apl_topk_g99_s0, ...
 
 Running several at once is faster because one training mostly waits for the simulator (one CPU core),
 leaving the GPU and other cores idle. Watch the Task Manager: if CPU use is near 100%, use fewer.
@@ -33,7 +36,11 @@ parser.add_argument("--part", default="1/1", help="k/n: run only the k-th of n e
 parser.add_argument("--parallel", type=int, default=1, help="number of trainings running at the same time")
 parser.add_argument("--threads", type=int, default=None,
                     help="CPU threads per training (default: 2 when parallel, otherwise PyTorch's default)")
-args = parser.parse_args()
+parser.add_argument("--tag", default="", help="added to run names (e.g. g99 -> apl_topk_g99_s0), so new settings never overwrite old runs")
+args, train_extra = parser.parse_known_args()          # unknown options (e.g. --gamma 0.99) go to train.py
+if train_extra and not args.tag:
+    raise SystemExit(f"You passed training options {train_extra} without --tag. Add --tag so these runs get "
+                     f"their own folders and do not mix with (or get skipped because of) existing runs.")
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 LOGS = os.path.join(BASE, "runs", "logs")
@@ -43,7 +50,9 @@ if unknown:
     raise SystemExit(f"Unknown model(s): {sorted(unknown)}. Choose from: {[n for n, _ in ALL]}")
 threads = args.threads if args.threads is not None else (2 if args.parallel > 1 else 0)
 
-jobs = [(f"{n}_s{s}", a + ["--seed", str(s), "--steps", str(args.steps), "--threads", str(threads)])
+tag = f"_{args.tag}" if args.tag else ""
+jobs = [(f"{n}{tag}_s{s}", a + ["--seed", str(s), "--steps", str(args.steps), "--threads", str(threads),
+                               "--name", f"{n}{tag}_s{s}"] + train_extra)
         for s in args.seeds for n, a in ALL if n in args.models]
 k, n = map(int, args.part.split("/"))
 jobs = jobs[k - 1::n]
@@ -54,6 +63,8 @@ for run, a in jobs:
     else:
         todo.append((run, a))
 print(f"Will train {len(todo)} run(s), {args.parallel} at a time: " + ", ".join(r for r, _ in todo), flush=True)
+if train_extra:
+    print(f"Training options for all runs: {' '.join(train_extra)}", flush=True)
 
 t_start = time.time()
 running, failed = {}, []                                    # run -> (process, log file, start time)

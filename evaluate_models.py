@@ -3,6 +3,8 @@
   python evaluate_models.py                        # all runs made by train.py (folders with config.json)
   python evaluate_models.py --runs baseline_s0 apl_topk_s0 --ckpt final
   python evaluate_models.py --domain_rand 1        # test under randomized colors/lighting instead
+  python evaluate_models.py --tag g99              # only runs named *_g99_s<seed>; results in runs/comparison_g99/
+  python evaluate_models.py --tag none             # only runs WITHOUT a tag (the first round)
 
 Per run:     runs/<run>/test_<ckpt>[_dr].csv     one row per test episode
 Comparison:  runs/comparison/test_summary[_dr].csv   one row per model (seeds pooled), with 95% CIs
@@ -24,16 +26,24 @@ parser.add_argument("--runs", nargs="*", default=None)
 parser.add_argument("--ckpt", default="best", help="best | final | ep00350 ...")
 parser.add_argument("--starts", type=int, default=20)
 parser.add_argument("--domain_rand", type=int, default=0)
+parser.add_argument("--tag", default=None, help="only runs with this tag ('none' = untagged runs); default: all")
 args = parser.parse_args()
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 RUNS = os.path.join(BASE, "runs")
-OUT = os.path.join(RUNS, "comparison")
+OUT = os.path.join(RUNS, "comparison" + (f"_{args.tag}" if args.tag and args.tag != "none" else ""))
 os.makedirs(OUT, exist_ok=True)
 SUFFIX = "_dr" if args.domain_rand else ""
 device = "cuda" if torch.cuda.is_available() else "cpu"
 
 runs = args.runs or sorted(os.path.basename(os.path.dirname(p)) for p in glob.glob(os.path.join(RUNS, "*", "config.json")))
+UNTAGGED = {"baseline", "apl_topk", "apl_conn", "ln", "ln_apl_topk", "ln_apl_conn", "baseline_dopamine", "all_trainable"}
+if args.tag and not args.runs:
+    labels = {r: re.sub(r"_s\d+$", "", r) for r in runs}
+    if args.tag == "none":
+        runs = [r for r in runs if labels[r] in UNTAGGED]
+    else:
+        runs = [r for r in runs if labels[r].endswith("_" + args.tag)]
 if not runs:
     raise SystemExit("No runs with config.json found. Train models with train.py first.")
 
@@ -118,11 +128,12 @@ for model, g in allep.groupby("model", sort=False):
 pd.DataFrame(summary).to_csv(os.path.join(OUT, f"test_summary{SUFFIX}.csv"), index=False)
 
 # Paired comparison vs baseline: same seed number and same start -> difference per pair
-if "baseline" in allep.model.values:
-    base = allep[allep.model == "baseline"].copy()
+BASE_LABEL = "baseline" + (f"_{args.tag}" if args.tag and args.tag != "none" else "")
+if BASE_LABEL in allep.model.values:
+    base = allep[allep.model == BASE_LABEL].copy()
     base["seed"] = base.run.str.extract(r"_s(\d+)$")[0]
     paired = []
-    for model, g in allep[allep.model != "baseline"].groupby("model", sort=False):
+    for model, g in allep[allep.model != BASE_LABEL].groupby("model", sort=False):
         g = g.copy()
         g["seed"] = g.run.str.extract(r"_s(\d+)$")[0]
         m = g.merge(base, on=["seed", "start"], suffixes=("", "_base"))
@@ -134,4 +145,4 @@ if "baseline" in allep.model.values:
         paired.append(row)
     pd.DataFrame(paired).to_csv(os.path.join(OUT, f"test_vs_baseline{SUFFIX}.csv"), index=False)
 
-print(f"\nSaved {OUT}/test_summary{SUFFIX}.csv" + (f" and test_vs_baseline{SUFFIX}.csv" if "baseline" in allep.model.values else ""))
+print(f"\nSaved {OUT}/test_summary{SUFFIX}.csv" + (f" and test_vs_baseline{SUFFIX}.csv" if BASE_LABEL in allep.model.values else ""))
