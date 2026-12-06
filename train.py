@@ -9,6 +9,9 @@
   python train.py --model baseline --rule dopamine     # Aim 2: KC->MBON by the dopamine rule
   python train.py --model all_trainable                # Aim 3: all layers trainable (dense), trained readout
   add --seed 1, --seed 2 for repeats; --steps 3000 for a quick test
+  python train.py --resume apl_topk_g99_s0 --extra_steps 50000 --name apl_topk_g99x_s0
+                                                       # continue a finished run (same settings) into a NEW folder;
+                                                       # the source run is not changed
 
 Learning rules (the ONLY difference between Baseline and Aim 2):
   gradient   DQN on the trainable parameters (replay buffer, target network, Huber loss)
@@ -20,7 +23,8 @@ Both use the same reward scaling, discount and the same KC->MBON constraints (co
 Output: runs/<model>[_dopamine][_shuffled]_s<seed>/ with config.json, train_log.csv, eval_log.csv,
 summary.txt and checkpoints/ (ep00000 = before learning, ep<N> at every evaluation, best.pt, final.pt).
 """
-import os, csv, json, math, time, random, argparse
+import os, csv, json, math, time, random, shutil, argparse
+import pandas as pd
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -53,15 +57,35 @@ parser.add_argument("--eta", type=float, default=0.05)
 parser.add_argument("--kappa", type=float, default=1.0)
 parser.add_argument("--tau", type=float, default=0.5)
 parser.add_argument("--delta_clip", type=float, default=1.0)
+parser.add_argument("--resume", default=None, help="run folder to continue from (its final.pt); settings are taken from it")
+parser.add_argument("--extra_steps", type=int, default=50_000, help="with --resume: training steps to add")
 args = parser.parse_args()
 
-cfg = make_config(args.model, kc_active=args.kc_active, ln_m=args.ln_m, orn_noise=args.orn_noise,
-                  shuffle=args.shuffle or None, seed=args.seed, readout_seed=args.seed)
+SRC = None
+if args.resume:
+    SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "runs", args.resume)
+    if not os.path.exists(os.path.join(SRC, "checkpoints", "final.pt")):
+        raise SystemExit(f"Cannot resume: {SRC}/checkpoints/final.pt not found")
+    prev = json.load(open(os.path.join(SRC, "config.json")))
+    keep = {k: getattr(args, k) for k in ["name", "threads", "resume", "extra_steps", "encoder"]}
+    for k, v in prev["train"].items():                     # identical settings to the source run
+        if k not in keep:
+            setattr(args, k, v)
+    for k, v in keep.items():
+        setattr(args, k, v)
+    cfg = prev["model"]
+    prev_train = pd.read_csv(os.path.join(SRC, "train_log.csv"))
+    START_STEP, START_EPISODE = int(prev_train.total_steps.iloc[-1]), int(prev_train.episode.iloc[-1])
+    args.steps = START_STEP + args.extra_steps
+else:
+    cfg = make_config(args.model, kc_active=args.kc_active, ln_m=args.ln_m, orn_noise=args.orn_noise,
+                      shuffle=args.shuffle or None, seed=args.seed, readout_seed=args.seed)
+    START_STEP, START_EPISODE = 0, 0
 if args.rule == "dopamine" and (cfg["layers"] != "connectome" or cfg["trainable"] != "kc_mbon"):
     raise SystemExit("The dopamine rule only applies to connectome models where only KC->MBON learns.")
 
 BASE = os.path.dirname(os.path.abspath(__file__))
-run_name = args.name or (args.model + ("_dopamine" if args.rule == "dopamine" else "")
+run_name = args.name or (f"{args.resume}_cont" if args.resume else None) or (args.model + ("_dopamine" if args.rule == "dopamine" else "")
                          + ("_shuffled" if cfg["shuffle"] else "") + f"_s{args.seed}")
 RUN = os.path.join(BASE, "runs", run_name)
 CKPT = os.path.join(RUN, "checkpoints")
@@ -82,22 +106,30 @@ DT = getattr(env, "delta_time", 1 / 30)
 TRACE_DECAY = math.exp(-DT / args.tau)
 task = LaneTask(env)
 
-# ---------- model: frozen shared encoder, then calibration ----------
+# ---------- model: frozen shared encoder, then calibration (or: continue a finished run) ----------
+if SRC:
+    q = BioQNet(cfg)
+    q.load_state_dict(torch.load(os.path.join(SRC, "checkpoints", "final.pt"), map_location="cpu"))
+    calibration, enc_meta = prev["calibration"], prev.get("encoder", {})
+    for f in os.listdir(os.path.join(SRC, "checkpoints")):     # keep earlier checkpoints for videos
+        if f.startswith("ep") or f == "best.pt":
+            shutil.copy2(os.path.join(SRC, "checkpoints", f), os.path.join(CKPT, f))
 enc_path = args.encoder if os.path.isabs(args.encoder) else os.path.join(BASE, args.encoder)
-if not os.path.exists(enc_path):
+if not SRC and not os.path.exists(enc_path):
     raise SystemExit(f"Encoder not found: {enc_path}\nRun python pretrain_encoder.py first.")
-q = BioQNet(cfg)
-q.cnn.load_state_dict(torch.load(enc_path, map_location="cpu"))
-enc_meta_path = os.path.join(os.path.dirname(enc_path), "encoder_meta.json")
-enc_meta = json.load(open(enc_meta_path)) if os.path.exists(enc_meta_path) else {}
+if not SRC:
+    q = BioQNet(cfg)
+    q.cnn.load_state_dict(torch.load(enc_path, map_location="cpu"))
+    enc_meta_path = os.path.join(os.path.dirname(enc_path), "encoder_meta.json")
+    enc_meta = json.load(open(enc_meta_path)) if os.path.exists(enc_meta_path) else {}
 
-frames, s = [], task.reset(CAL_SEED + 1_000 * args.seed)
-while len(frames) < 300:                                   # random driving, separate seeds
-    frames.append(s)
-    s, _, term, trunc, _ = task.step(random.randrange(len(STEERS)))
-    if term or trunc:
-        s = task.reset(CAL_SEED + 1_000 * args.seed + len(frames))
-calibration = q.calibrate(torch.as_tensor(np.stack(frames)))
+    frames, s = [], task.reset(CAL_SEED + 1_000 * args.seed)
+    while len(frames) < 300:                               # random driving, separate seeds
+        frames.append(s)
+        s, _, term, trunc, _ = task.step(random.randrange(len(STEERS)))
+        if term or trunc:
+            s = task.reset(CAL_SEED + 1_000 * args.seed + len(frames))
+    calibration = q.calibrate(torch.as_tensor(np.stack(frames)))
 q = q.to(device)
 random.seed(args.seed); np.random.seed(args.seed); torch.manual_seed(args.seed)
 
@@ -106,6 +138,8 @@ n_trainable = sum(p.numel() for p in params)
 if cfg["layers"] == "connectome":
     MASK = q.mask_kc_mbon
     W_start = q.W_kc_mbon.detach().clone()
+    if SRC:                                                # constraints refer to the weights before ANY learning
+        W_start = torch.load(os.path.join(SRC, "checkpoints", "ep00000.pt"), map_location=device)["W_kc_mbon"]
     W_REF = W_start[MASK > 0].mean().item()
     W_MAX = args.w_max * W_REF
     COL_TOTAL = W_start.sum(0)
@@ -225,22 +259,44 @@ def evaluate():
 with open(os.path.join(RUN, "config.json"), "w") as f:
     json.dump({"run": run_name, "model": cfg, "preset": args.model, "rule": args.rule, "train": vars(args),
                "calibration": calibration, "encoder": {"path": args.encoder, **enc_meta},
-               "trainable_weights": n_trainable, "dt": DT}, f, indent=2)
-torch.save(q.state_dict(), os.path.join(CKPT, "ep00000.pt"))      # before any learning
+               "trainable_weights": n_trainable, "dt": DT,
+               "resumed_from": args.resume, "start_step": START_STEP}, f, indent=2)
+if not SRC:
+    torch.save(q.state_dict(), os.path.join(CKPT, "ep00000.pt"))  # before any learning
 
-train_file = open(os.path.join(RUN, "train_log.csv"), "w", newline="")
-train_log = csv.writer(train_file)
-train_log.writerow(["episode", "total_steps", "reward", "length", "epsilon", "mean_loss", "delta_abs_mean"])
-eval_file = open(os.path.join(RUN, "eval_log.csv"), "w", newline="")
-eval_log = csv.writer(eval_file)
-eval_log.writerow(["episode", "total_steps", "reward_mean", "reward_sd", "length_mean", "length_sd",
-                   "lane_dev_mean", "heading_sd", "kc_frac_active"])
+if SRC:                                                    # logs continue from the source run
+    shutil.copy2(os.path.join(SRC, "train_log.csv"), os.path.join(RUN, "train_log.csv"))
+    shutil.copy2(os.path.join(SRC, "eval_log.csv"), os.path.join(RUN, "eval_log.csv"))
+    train_file = open(os.path.join(RUN, "train_log.csv"), "a", newline="")
+    eval_file = open(os.path.join(RUN, "eval_log.csv"), "a", newline="")
+    train_log, eval_log = csv.writer(train_file), csv.writer(eval_file)
+else:
+    train_file = open(os.path.join(RUN, "train_log.csv"), "w", newline="")
+    train_log = csv.writer(train_file)
+    train_log.writerow(["episode", "total_steps", "reward", "length", "epsilon", "mean_loss", "delta_abs_mean"])
+    eval_file = open(os.path.join(RUN, "eval_log.csv"), "w", newline="")
+    eval_log = csv.writer(eval_file)
+    eval_log.writerow(["episode", "total_steps", "reward_mean", "reward_sd", "length_mean", "length_sd",
+                       "lane_dev_mean", "heading_sd", "kc_frac_active"])
 
 print(f"Run: {RUN} | model: {args.model} | rule: {args.rule} | trainable weights: {n_trainable:,} "
       f"| domain rand: {args.domain_rand} | device: {device} | steps: {args.steps:,}", flush=True)
-step, episode = 0, 0
+step, episode = START_STEP, START_EPISODE
 streak, streak_start, converged_at = 0, None, None
 best = (-1.0, -1e9)
+if SRC:                                                    # carry over best checkpoint and convergence streak
+    prev_eval = pd.read_csv(os.path.join(SRC, "eval_log.csv"))
+    for _, r in prev_eval.iterrows():
+        best = max(best, (r.length_mean, r.reward_mean))
+        if r.length_mean >= CONVERGE_LEN:
+            streak += 1
+            if streak == 1:
+                streak_start = int(r.episode)
+            if streak >= CONVERGE_STREAK and converged_at is None:
+                converged_at = streak_start
+        else:
+            streak = 0
+    print(f"Resuming {args.resume} at step {START_STEP:,} (episode {START_EPISODE}); training to step {args.steps:,}", flush=True)
 ep_rewards, ep_lengths = [], []
 t0 = time.time()
 
@@ -265,7 +321,7 @@ while step < args.steps:
             deltas.append(abs(rule.step(layers["kc"][0], a, qv[0, a].item(), r * args.reward_scale, q_next, term)))
         else:
             buf.add(g[0].cpu().numpy(), a, r * args.reward_scale, g2[0].cpu().numpy(), float(term))
-            if step >= LEARN_START:
+            if step - START_STEP >= LEARN_START:             # (replay buffer starts empty, also when resuming)
                 losses.append(update_gradient())
             if step % TARGET_EVERY == 0:
                 q_target.load_state_dict(q.state_dict())
@@ -309,6 +365,7 @@ if not os.path.exists(os.path.join(CKPT, "best.pt")):
     torch.save(q.state_dict(), os.path.join(CKPT, "best.pt"))
 with open(os.path.join(RUN, "summary.txt"), "w") as f:
     f.write(f"episodes: {episode}\nsteps: {step}\nconverged_at_episode: {converged_at}\n"
-            f"best_eval_length: {best[0]}\nminutes: {(time.time() - t0) / 60:.1f}\n")
+            f"best_eval_length: {best[0]}\nminutes: {(time.time() - t0) / 60:.1f}\n"
+            + (f"resumed_from: {args.resume} at step {START_STEP}\n" if SRC else ""))
 print(f"Done: {episode} episodes, {step} steps, converged at episode {converged_at}")
 train_file.close(); eval_file.close(); env.close()

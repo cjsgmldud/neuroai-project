@@ -25,6 +25,7 @@ They differ only in what each aim changes:
 | `apl_conn` (Aim 1) | hemibrain KC <-> APL weights, gain set for 10% active | no | gradient | KC -> MBON only |
 | `ln` (Aim 1) | none | divisive normalization (Olsen 2010) | gradient | KC -> MBON only |
 | `ln_apl_topk`, `ln_apl_conn` (Aim 1) | as above | yes | gradient | KC -> MBON only |
+| `apl_conn_ct`, `ln_apl_conn_ct` (Aim 1) | hemibrain APL, one gain per KC class (αβ, α'β', γ), each class 10% active | no / yes | gradient | KC -> MBON only |
 | `baseline --rule dopamine` (Aim 2) | none | no | dopamine rule | KC -> MBON only |
 | `all_trainable` (Aim 3) | none | no | gradient | all layers (dense), readout |
 
@@ -39,6 +40,7 @@ They differ only in what each aim changes:
 | `evaluate_models.py` | Final test: same 20 held-out starts for all; success, steps, lane deviation, heading SD, KC sparsity, convergence, 95% CIs, paired vs baseline |
 | `export_model.py` | Exports a trained model for the Duckiebot (`policy.npz`, NumPy only) and checks it matches PyTorch |
 | `duckiebot/` | `fly_policy.py` (NumPy policy), `fly_policy_node.py` (ROS node: camera -> driving command), `offline_check.py` (run policies on a recorded robot video) |
+| `plot_round_overview.py` | One-slide overview of a round: test results with 95% CIs and learning curves (`--tag g99`) |
 | `tests/test_models.py` | Offline tests with a fake connectome (no simulator needed) |
 
 Order:

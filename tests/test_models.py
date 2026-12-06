@@ -22,7 +22,7 @@ def make_mock_connectome(d, seed=0):
     rng = np.random.default_rng(seed)
     orn = pd.DataFrame({"bodyId": np.arange(1000, 1000 + 51 * 3), "type": [f"ORN_G{i // 3:02d}" for i in range(51 * 3)]})
     pn = pd.DataFrame({"bodyId": np.arange(2000, 2030), "type": [f"G{i:02d}_adPN" for i in range(30)]})
-    kc = pd.DataFrame({"bodyId": np.arange(3000, 3300), "type": ["KCab"] * 300})
+    kc = pd.DataFrame({"bodyId": np.arange(3000, 3300), "type": ["KCab-m", "KCa'b'-ap1", "KCg-m"] * 100})
     mbon = pd.DataFrame({"bodyId": np.arange(4000, 4020), "type": [f"MBON{i:02d}" for i in range(20)]})
     for df, name in [(orn, "ORN"), (pn, "PN"), (kc, "KC"), (mbon, "MBON")]:
         df.assign(instance=df.type).to_csv(f"{d}/{name}.csv", index=False)
@@ -35,7 +35,8 @@ def make_mock_connectome(d, seed=0):
     pd.DataFrame(rows, columns=["bodyId_pre", "bodyId_post", "weight"]).to_csv(f"{d}/KC_MBON_connections.csv", index=False)
     pd.DataFrame({"bodyId": [5000], "type": ["APL"], "instance": ["APL_R"]}).to_csv(f"{d}/APL.csv", index=False)
     pd.DataFrame({"bodyId_pre": kc.bodyId, "bodyId_post": 5000, "weight": rng.integers(1, 30, 300)}).to_csv(f"{d}/KC_APL_connections.csv", index=False)
-    pd.DataFrame({"bodyId_pre": 5000, "bodyId_post": kc.bodyId, "weight": rng.integers(1, 30, 300)}).to_csv(f"{d}/APL_KC_connections.csv", index=False)
+    apl_w = rng.integers(1, 30, 300) * np.tile([1, 2, 1], 100)
+    pd.DataFrame({"bodyId_pre": 5000, "bodyId_post": kc.bodyId, "weight": apl_w}).to_csv(f"{d}/APL_KC_connections.csv", index=False)
 
 
 def main():
@@ -65,6 +66,10 @@ def main():
             frac = (L["kc"] > 0).float().mean().item()
             if cfg["apl"] != "none":
                 assert abs(frac - cfg["kc_active"]) < 0.03, (preset, frac)
+            if cfg["kc_class_scale"]:                   # every KC class at the target sparsity
+                on = (L["kc"] > 0).float().mean(0)
+                for ci in torch.unique(net.kc_class).tolist():
+                    assert abs(float(on[net.kc_class == ci].mean()) - cfg["kc_active"]) < 0.04, (preset, ci)
             # replay-buffer path (stored glomerulus values) == full forward from the image
             with torch.no_grad():
                 assert torch.allclose(net(frames, noise=False),

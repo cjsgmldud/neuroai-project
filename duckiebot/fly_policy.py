@@ -101,7 +101,8 @@ class FlyPolicy:
         if cfg["apl"] == "topk":
             kc = _relu(kc_in - np.partition(kc_in, -self.k)[-self.k])
         elif cfg["apl"] == "connectome":
-            kc = _relu(kc_in - float(w["apl_gain"]) * w["w_apl_kc"] * float(kc_in @ w["w_kc_apl"]))
+            w_inh = w["w_apl_kc"] * w["apl_kc_gain"] if "apl_kc_gain" in w else w["w_apl_kc"]   # per-KC-class gains
+            kc = _relu(kc_in - float(w["apl_gain"]) * w_inh * float(kc_in @ w["w_kc_apl"]))
         else:
             kc = _relu(kc_in)
         if cfg["layers"] == "connectome":
