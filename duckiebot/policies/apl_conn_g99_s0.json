@@ -1,0 +1,26 @@
+{
+  "run": "apl_conn_g99_s0",
+  "checkpoint": "best",
+  "model": {
+    "n_actions": 5,
+    "orn_noise": 0.1,
+    "layers": "connectome",
+    "trainable": "kc_mbon",
+    "readout": "opponent",
+    "apl": "connectome",
+    "kc_active": 0.1,
+    "ln": false,
+    "ln_n": 1.5,
+    "ln_m": 1.0,
+    "shuffle": false,
+    "seed": 0,
+    "readout_seed": 0
+  },
+  "rule": "gradient",
+  "gamma": null,
+  "reward_scale": null,
+  "export_check": {
+    "max_q_difference": 7.343444449141004e-07,
+    "same_action_fraction": 1.0
+  }
+}
