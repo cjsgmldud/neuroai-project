@@ -12,3 +12,5 @@ runs/*/videos/
 **/checkpoints/
 *.ts
 *.npz
+# ...except the exported robot policies (a few MB each), so teammates get them with git pull
+!duckiebot/policies/*.npz

@@ -77,3 +77,14 @@ if ts_ok:
     print(f"  TorchScript vs PyTorch: same action on {100 * (q_ts.argmax(1) == q_torch.argmax(1)).mean():.1f}% of frames")
 if max_rel > 1e-3 or agree < 0.99:
     raise SystemExit("WARNING: the NumPy copy does not match the trained model. Do not use it on the robot.")
+
+# 4. Copy into the repo's duckiebot/policies/ folder (tracked by git), so a teammate gets it with `git pull`
+POL = os.path.join(BASE, "duckiebot", "policies")
+os.makedirs(POL, exist_ok=True)
+shutil.copy(os.path.join(OUT, "policy.npz"), os.path.join(POL, f"{args.run}.npz"))
+info = {"run": args.run, "checkpoint": args.ckpt, "model": cfg_all.get("model"), "rule": cfg_all.get("rule", "gradient"),
+        "gamma": cfg_all.get("gamma"), "reward_scale": cfg_all.get("reward_scale"),
+        "export_check": {"max_q_difference": float(max_rel), "same_action_fraction": float(agree)}}
+json.dump(info, open(os.path.join(POL, f"{args.run}.json"), "w"), indent=2)
+print(f"  Copied to duckiebot/policies/{args.run}.npz -> commit and push it for the robot:")
+print(f"    git add duckiebot/policies && git commit -m \"Policy {args.run}\" && git push")
