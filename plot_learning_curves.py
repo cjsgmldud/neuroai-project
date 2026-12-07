@@ -80,7 +80,7 @@ if not models:
     raise SystemExit("No runs found.")
 ref = load("baseline")
 
-ncol = 4 if len(models) > 4 else len(models)
+ncol = 4 if len(models) > 6 else (3 if len(models) > 4 else len(models))
 nrow = -(-len(models) // ncol)
 fig, axs = plt.subplots(nrow, ncol, figsize=(3.25 * ncol, 3.1 * nrow + 0.4), sharex=True, sharey=True, squeeze=False)
 xmax = max(d[0].total_steps.iloc[-1] for d in data.values() if d) / 1000
