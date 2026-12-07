@@ -128,7 +128,7 @@ if not args.no_overlay:
     fig, ax = plt.subplots(figsize=(10.5, 5.6))
     ax.axvspan(0, args.explore_k, color="#f3f4f6", zorder=0)
     ax.text(args.explore_k / 2, 505, "exploration decaying", ha="center", va="top", fontsize=8.5, color=MUTED)
-    starts = {d[3] for d in data.values() if d and d[3]}
+    starts = {round(d[3] / 5000) * 5000 for d in data.values() if d and d[3]}   # runs differ by a few steps
     for st in starts:
         ax.axvline(st / 1000, color=MUTED, lw=1, ls=":")
         ax.text(st / 1000 + 1, 505, "continued training", ha="left", va="top", fontsize=8.5, color=MUTED)
