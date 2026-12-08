@@ -35,7 +35,9 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 RUNS = os.path.join(BASE, "runs")
 OUT = os.path.join(RUNS, "comparison" + (f"_{args.tag}" if args.tag and args.tag != "none" else ""))
 os.makedirs(OUT, exist_ok=True)
-SUFFIX = "_dr" if args.domain_rand else ""
+# Non-default settings get their own file names, so a 50-start test does not overwrite the 20-start one
+SUFFIX = ("_dr" if args.domain_rand else "") + (f"_{args.starts}starts" if args.starts != 20 else "") \
+         + (f"_{args.ckpt}" if args.ckpt != "best" else "")
 device = "cuda" if torch.cuda.is_available() else "cpu"
 
 runs = args.runs or sorted(os.path.basename(os.path.dirname(p)) for p in glob.glob(os.path.join(RUNS, "*", "config.json")))
@@ -103,7 +105,7 @@ for run in runs:
                          "steer_change": np.mean(np.abs(np.diff([STEERS[a] for a in acts]))) if len(acts) > 1 else np.nan,
                          "actions": "".join(map(str, acts))})
     df = pd.DataFrame(episodes)
-    df.to_csv(os.path.join(run_dir, f"test_{args.ckpt}{SUFFIX}.csv"), index=False)
+    df.to_csv(os.path.join(run_dir, f"test{SUFFIX or '_best'}.csv"), index=False)
     rows.append(df)
     print(f"{run:28s} success {100 * df.success.mean():5.1f}% | steps {df.steps.mean():5.0f} | "
           f"lane dev {df.lane_dev.mean():.3f} m | heading SD {df.heading_sd.mean():.3f} | "

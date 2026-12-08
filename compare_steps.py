@@ -1,0 +1,99 @@
+"""Statistical comparison of steps driven on the test starts (output of evaluate_models.py).
+
+  python evaluate_models.py --tag g99 --starts 50 --runs <runs...>     # 50 test starts (see README / chat)
+  python compare_steps.py --tag g99 --starts 50
+
+Design: every model drives the SAME test starts, so the comparison is paired by start.
+For each model, steps are averaged over its seeds per start (one value per start), then
+  1. Friedman test across all models (blocks = starts): do the models differ at all?
+  2. Planned contrasts, one per question of the project, each a Wilcoxon signed-rank test on the per-start
+     differences, with the mean difference + bootstrap 95% CI and the rank-biserial effect size (-1..1).
+     p-values are Holm-corrected across all contrasts.
+Caveat: the unit is the test start, so this asks whether THESE trained networks drive differently.
+Whether an architecture reliably learns better is a question about seeds, which needs more seeds.
+Saves runs/comparison_<tag>/steps_stats[_<N>starts].csv
+"""
+import os, argparse
+import numpy as np
+import pandas as pd
+from scipy import stats
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--tag", default="g99")
+parser.add_argument("--starts", type=int, default=20)
+parser.add_argument("--ckpt", default="best")
+args = parser.parse_args()
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+CMP = os.path.join(BASE, "runs", f"comparison_{args.tag}")
+SUFFIX = (f"_{args.starts}starts" if args.starts != 20 else "") + (f"_{args.ckpt}" if args.ckpt != "best" else "")
+ep = pd.read_csv(os.path.join(CMP, f"test_episodes{SUFFIX}.csv"))
+ep["base"] = ep.model.str.replace(f"_{args.tag}", "", regex=False)
+
+NAMES = {"baseline": "Baseline (no APL)", "apl_topk": "+APL, top 10%", "apl_conn": "+APL, connectome",
+         "apl_conn_ct": "+APL, connectome, per-class gain", "ln_apl_conn_ct": "+LN +APL connectome, per-class gain",
+         "baseline_dopamine": "Dopamine, no APL", "apl_topk_dopamine": "Dopamine, +APL top 10%",
+         "all_trainable_rs1": "All-trainable (non-bio)"}
+CONTRASTS = [  # (aim, model, compared with, question)
+    ("Aim 1", "apl_topk", "baseline", "APL top 10% vs no APL"),
+    ("Aim 1", "apl_conn", "baseline", "APL connectome vs no APL"),
+    ("Aim 1", "apl_conn_ct", "baseline", "APL connectome + per-class gain vs no APL"),
+    ("Aim 1", "ln_apl_conn_ct", "baseline", "LN + APL connectome (per-class) vs no APL"),
+    ("Aim 1", "apl_topk", "apl_conn", "top 10% rule vs connectome APL"),
+    ("Aim 1", "apl_conn_ct", "apl_conn", "per-class gain vs one gain"),
+    ("Aim 2", "baseline_dopamine", "baseline", "dopamine vs gradient, no APL"),
+    ("Aim 2", "apl_topk_dopamine", "apl_topk", "dopamine vs gradient, APL top 10%"),
+    ("Aim 3", "all_trainable_rs1", "apl_topk", "all-trainable vs best bio model"),
+    ("Aim 3", "all_trainable_rs1", "baseline", "all-trainable vs baseline"),
+]
+models = [m for m in NAMES if m in set(ep.base)]
+wide = ep[ep.base.isin(models)].groupby(["start", "base"]).steps.mean().unstack()[models]   # starts x models
+seeds = ep.groupby("base").run.nunique()
+rng = np.random.default_rng(0)
+
+
+def boot_ci(x, n=10000):
+    idx = rng.integers(0, len(x), (n, len(x)))
+    return np.percentile(x[idx].mean(1), [2.5, 97.5])
+
+
+print(f"Steps driven on {len(wide)} test starts (max 500), seeds averaged per start\n")
+for m in models:
+    x = wide[m].values
+    lo, hi = boot_ci(x)
+    fin = ep[ep.base == m].success.mean()
+    print(f"  {NAMES[m]:38s} seeds {seeds[m]}  mean {x.mean():5.0f} [{lo:4.0f}, {hi:4.0f}]  median {np.median(x):5.0f}  finished {100 * fin:4.0f}%")
+
+fr = stats.friedmanchisquare(*[wide[m].values for m in models])
+print(f"\nFriedman test across {len(models)} models: chi2 = {fr.statistic:.1f}, p = {fr.pvalue:.2g}\n")
+
+rows = []
+for aim, a, b, q in CONTRASTS:
+    if a not in wide or b not in wide:
+        continue
+    d = (wide[a] - wide[b]).values
+    nz = d[d != 0]
+    w = stats.wilcoxon(d, zero_method="zsplit")
+    ranks = stats.rankdata(np.abs(nz))
+    rbc = (ranks[nz > 0].sum() - ranks[nz < 0].sum()) / ranks.sum() if len(nz) else 0.0
+    lo, hi = boot_ci(d)
+    rows.append({"aim": aim, "question": q, "model": NAMES[a], "vs": NAMES[b], "starts": len(d),
+                 "mean_diff": d.mean(), "ci_low": lo, "ci_high": hi, "median_diff": np.median(d),
+                 "better_starts": int((d > 0).sum()), "worse_starts": int((d < 0).sum()),
+                 "rank_biserial": rbc, "p": w.pvalue})
+res = pd.DataFrame(rows)
+order = np.argsort(res.p.values)
+adj, running = np.empty(len(res)), 0.0
+for i, j in enumerate(order):                       # Holm step-down
+    running = max(running, min(1.0, (len(res) - i) * res.p.values[j]))
+    adj[j] = running
+res["p_holm"] = adj
+res["significant"] = res.p_holm < 0.05
+res.to_csv(os.path.join(CMP, f"steps_stats{SUFFIX}.csv"), index=False)
+
+for _, r in res.iterrows():
+    p = "p < 0.001" if r.p_holm < 0.001 else f"p = {r.p_holm:.3g}"
+    print(f"  {r.aim}  {r.question:42s} {r.mean_diff:+5.0f} steps [{r.ci_low:+4.0f}, {r.ci_high:+4.0f}]  "
+          f"better/worse on {r.better_starts}/{r.worse_starts} starts  r = {r.rank_biserial:+.2f}  {p}{'  *' if r.significant else ''}")
+print(f"\nWilcoxon signed-rank, paired by start; p Holm-corrected over {len(res)} contrasts. "
+      f"Saved {os.path.join(CMP, f'steps_stats{SUFFIX}.csv')}")
