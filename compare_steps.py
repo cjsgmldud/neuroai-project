@@ -11,12 +11,16 @@ For each model, steps are averaged over its seeds per start (one value per start
      p-values are Holm-corrected across all contrasts.
 Caveat: the unit is the test start, so this asks whether THESE trained networks drive differently.
 Whether an architecture reliably learns better is a question about seeds, which needs more seeds.
-Saves runs/comparison_<tag>/steps_stats[_<N>starts].csv
+Saves runs/comparison_<tag>/steps_stats[_<N>starts].csv and steps_driven[_<N>starts].png
+(steps per test start as dots, mean and 95% CI per model).
 """
 import os, argparse
 import numpy as np
 import pandas as pd
 from scipy import stats
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--tag", default="g99")
@@ -97,3 +101,30 @@ for _, r in res.iterrows():
           f"better/worse on {r.better_starts}/{r.worse_starts} starts  r = {r.rank_biserial:+.2f}  {p}{'  *' if r.significant else ''}")
 print(f"\nWilcoxon signed-rank, paired by start; p Holm-corrected over {len(res)} contrasts. "
       f"Saved {os.path.join(CMP, f'steps_stats{SUFFIX}.csv')}")
+
+# ---------- figure: steps per start, mean and 95% CI per model ----------
+GRP = {"baseline": "Baseline", "apl_topk": "Aim 1", "apl_conn": "Aim 1", "apl_conn_ct": "Aim 1", "ln_apl_conn_ct": "Aim 1",
+       "baseline_dopamine": "Aim 2", "apl_topk_dopamine": "Aim 2", "all_trainable_rs1": "Aim 3"}
+COL = {"Baseline": "#8a919c", "Aim 1": "#257de0", "Aim 2": "#f47230", "Aim 3": "#00b894"}   # validated palette
+INK, GRID = "#1f2430", "#e6e8ec"
+plt.rcParams.update({"font.size": 10.5, "axes.edgecolor": "#9aa1ab", "axes.labelcolor": "#2d3340",
+                     "xtick.color": "#4a5160", "ytick.color": "#2d3340"})
+fig, ax = plt.subplots(figsize=(7.8, 0.62 * len(models) + 1.2))
+y = np.arange(len(models))[::-1]
+ax.axvline(500, color=GRID, lw=1)
+for yi, m in zip(y, models):
+    x, c = wide[m].values, COL[GRP[m]]
+    ax.scatter(x, yi + rng.uniform(-0.18, 0.18, len(x)), s=14 if len(x) <= 30 else 9, color=c, alpha=.35, lw=0, zorder=2)
+    lo, hi = boot_ci(x)
+    ax.plot([lo, hi], [yi, yi], color=c, lw=3, solid_capstyle="round", zorder=3)
+    ax.plot(x.mean(), yi, "o", ms=9, color=c, mec="white", mew=2, zorder=4)
+    ax.text(515, yi, f"{x.mean():.0f}", va="center", fontsize=9.5, color=INK)
+ax.set_yticks(y, [NAMES[m] for m in models])
+ax.set_xlim(0, 545)
+ax.set_xlabel("Steps driven per test start (max 500)")
+ax.grid(axis="x", color=GRID, lw=.8); ax.set_axisbelow(True)
+ax.spines[["top", "right", "left"]].set_visible(False); ax.tick_params(axis="y", length=0)
+ax.set_title(f"Steps driven on {len(wide)} test starts (mean, 95% CI; dots = starts)", loc="left",
+             fontsize=12, fontweight="bold", color=INK)
+fig.savefig(os.path.join(CMP, f"steps_driven{SUFFIX}.png"), dpi=200, bbox_inches="tight")
+print(f"Saved {os.path.join(CMP, f'steps_driven{SUFFIX}.png')}")
